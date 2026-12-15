@@ -22,6 +22,10 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
     /// Extra vertical spacing (in points) kept between the active field and the keyboard.
     public var keyboardDistanceFromTextField: CGFloat = 12
 
+    /// Extra height (in points) added when the active field shows the keyboard prediction bar.
+    /// Set to `0` if your target iOS version already includes the prediction bar in `keyboardFrameEndUserInfoKey`.
+    public var predictionBarHeight: CGFloat = 44
+
     /// When `true`, tapping outside the active text input dismisses the keyboard.
     public var resignOnTouchOutside: Bool = true
 
@@ -61,8 +65,10 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
                        name: UITextView.textDidBeginEditingNotification, object: nil)
         nc.addObserver(self, selector: #selector(fieldDidEndEditing(_:)),
                        name: UITextView.textDidEndEditingNotification, object: nil)
-        nc.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)),
+        nc.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
                        name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        nc.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
+                       name: UIResponder.keyboardDidChangeFrameNotification, object: nil)
         nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
                        name: UIResponder.keyboardWillHideNotification, object: nil)
     }
@@ -85,7 +91,7 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
             installTapOutsideGestureIfNeeded(on: window)
         }
 
-        // Handle switching between fields while the keyboard is already visible.
+        // Handle switching between fields or when keyboardFrame arrived before beginEditing.
         if let kbFrame = lastKeyboardFrameInWindow,
            kbFrame.height > 0,
            let window = field.window {
@@ -105,7 +111,7 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         activeField = nil
     }
 
-    @objc private func keyboardWillChangeFrame(_ notification: Notification) {
+    @objc private func keyboardFrameChanged(_ notification: Notification) {
         guard let userInfo = notification.userInfo,
               let kbScreenFrame = (userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
         else { return }
@@ -116,11 +122,18 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         lastAnimationDuration = duration
         lastAnimationCurveRaw = curveRaw
 
-        guard let field = activeField, let window = field.window else { return }
+        guard let window = activeField?.window ?? activeKeyWindow() else { return }
 
         let kbFrame = window.convert(kbScreenFrame, from: nil)
         lastKeyboardFrameInWindow = kbFrame
-        currentKeyboardHeight = kbFrame.height
+
+        guard let field = activeField else {
+            currentKeyboardHeight = kbFrame.height
+            return
+        }
+
+        let effectiveFrame = effectiveKeyboardFrame(kbFrame, for: field)
+        currentKeyboardHeight = effectiveFrame.height
 
         installTapOutsideGestureIfNeeded(on: window)
         scheduleAdjustment(
@@ -144,6 +157,42 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         resetAdjustment(duration: duration, curveRaw: curveRaw)
     }
 
+    // MARK: - Prediction Bar Calculation
+
+    private func showsPredictionBar(for field: UIView) -> Bool {
+        guard predictionBarHeight > 0,
+              let traits = field as? UITextInputTraits else {
+            return false
+        }
+        if traits.isSecureTextEntry == true {
+            return false
+        }
+        if traits.autocorrectionType == .no {
+            return false
+        }
+        if let keyboardType = traits.keyboardType {
+            switch keyboardType {
+            case .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad:
+                return false
+            default:
+                break
+            }
+        }
+        return true
+    }
+
+    private func effectiveKeyboardFrame(_ kbFrame: CGRect, for field: UIView) -> CGRect {
+        guard kbFrame.height > 0, showsPredictionBar(for: field) else {
+            return kbFrame
+        }
+        return CGRect(
+            x: kbFrame.origin.x,
+            y: max(0, kbFrame.origin.y - predictionBarHeight),
+            width: kbFrame.size.width,
+            height: kbFrame.size.height + predictionBarHeight
+        )
+    }
+
     // MARK: - Layout Adjustment
 
     private func scheduleAdjustment(
@@ -153,18 +202,19 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         duration: Double,
         curveRaw: UInt
     ) {
-        // Yield one runloop turn so SwiftUI/AutoLayout finishes any native safe-area pass
-        // before we measure whether the active field is still covered.
         Task { @MainActor [weak self, weak field, weak window] in
             guard let self,
                   let field,
                   let window,
                   self.activeField === field else { return }
 
+            let effectiveFrame = self.effectiveKeyboardFrame(keyboardFrame, for: field)
+            self.currentKeyboardHeight = effectiveFrame.height
+
             self.applyAdjustment(
                 field: field,
                 window: window,
-                keyboardFrame: keyboardFrame,
+                keyboardFrame: effectiveFrame,
                 duration: duration,
                 curveRaw: curveRaw
             )
@@ -187,7 +237,7 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         let padding = keyboardDistanceFromTextField
         let options = UIView.AnimationOptions(rawValue: curveRaw << 16)
 
-        // 1. Prefer adjusting an enclosing UIScrollView so navigation bars stay fixed.
+        // 1. Prefer adjusting an enclosing vertical UIScrollView so navigation bars stay fixed.
         if let scrollView = enclosingScrollView(for: field) {
             if adjustedScrollView !== scrollView {
                 resetAdjustment(duration: 0, curveRaw: curveRaw)
@@ -208,6 +258,7 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
                     self.savedScrollIndicatorInsetBottom,
                     keyboardFrame.height
                 )
+                scrollView.layoutIfNeeded()
                 if deltaY > 0 {
                     scrollView.contentOffset.y += deltaY
                 }
@@ -296,11 +347,23 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
 
     // MARK: - Responder Chain Helpers
 
+    private func activeKeyWindow() -> UIWindow? {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+    }
+
     private func enclosingScrollView(for view: UIView) -> UIScrollView? {
         var current = view.superview
         while let superview = current {
             if let scrollView = superview as? UIScrollView, scrollView.isScrollEnabled {
-                return scrollView
+                let isHorizontalOnly = (scrollView.contentSize.width > scrollView.bounds.width)
+                    && (scrollView.contentSize.height <= scrollView.bounds.height)
+                    && !scrollView.alwaysBounceVertical
+                if !isHorizontalOnly {
+                    return scrollView
+                }
             }
             current = superview.superview
         }
