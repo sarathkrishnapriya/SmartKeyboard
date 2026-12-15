@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import Combine
 import UIKit
 
 /// Global, zero-boilerplate keyboard manager for UIKit and SwiftUI.
@@ -8,7 +9,7 @@ import UIKit
 /// SmartKeyboard.shared.isEnabled = true
 /// ```
 @MainActor
-public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
+public final class SmartKeyboard: NSObject, ObservableObject, UIGestureRecognizerDelegate {
     public static let shared = SmartKeyboard()
 
     /// Enables or disables automatic keyboard handling across all screens.
@@ -29,14 +30,57 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
     /// When `true`, tapping outside the active text input dismisses the keyboard.
     public var resignOnTouchOutside: Bool = true
 
+    /// Optional custom predicate to override whether tapping `touchedView` should dismiss the keyboard.
+    public var shouldResignOnTouch: ((UIView) -> Bool)?
+
     /// View controller classes where `SmartKeyboard` should not adjust layout.
     public var disabledViewControllerTypes: [UIViewController.Type] = []
 
+    /// Attaches an automatic Previous / Next / Done `UIToolbar` when `inputAccessoryView` is `nil`.
+    public var enableAutoToolbar: Bool = false
+
+    /// Optional tint color applied to the automatic toolbar's buttons.
+    public var toolbarTintColor: UIColor?
+
+    /// Title used for the automatic toolbar's dismiss button.
+    public var toolbarDoneButtonTitle: String = "Done"
+
+    /// View controller classes where the automatic toolbar should not be attached.
+    public var disabledToolbarViewControllerTypes: [UIViewController.Type] = []
+
+    /// When `true`, sets `returnKeyType` to `.next` for intermediate fields and `.done` for the last field.
+    public var autoManageReturnKeyType: Bool = false
+
+    /// Called when the keyboard is shown (or changes height while visible) with the effective keyboard height.
+    public var onKeyboardWillShow: ((CGFloat) -> Void)?
+
+    /// Called when the keyboard is about to hide.
+    public var onKeyboardWillHide: (() -> Void)?
+
+    /// Called whenever `currentKeyboardHeight` changes.
+    public var onKeyboardHeightDidChange: ((CGFloat) -> Void)?
+
     /// Height (in points) of the currently visible keyboard, or `0` when hidden.
-    public private(set) var currentKeyboardHeight: CGFloat = 0
+    @Published public private(set) var currentKeyboardHeight: CGFloat = 0
+
+    /// Returns `true` when there is a previous focusable field in the current container.
+    public var canGoPrevious: Bool {
+        guard let field = activeField else { return false }
+        let fields = orderedResponderFields(for: field)
+        guard let index = fields.firstIndex(where: { $0 === field }) else { return false }
+        return index > 0
+    }
+
+    /// Returns `true` when there is a next focusable field in the current container.
+    public var canGoNext: Bool {
+        guard let field = activeField else { return false }
+        let fields = orderedResponderFields(for: field)
+        guard let index = fields.firstIndex(where: { $0 === field }) else { return false }
+        return index < fields.count - 1
+    }
 
     private weak var activeField: UIView?
-    private weak var shiftedViewController: UIViewController?
+    private weak var shiftedView: UIView?
     private weak var adjustedScrollView: UIScrollView?
     private weak var tapWindow: UIWindow?
     private var tapGesture: UITapGestureRecognizer?
@@ -49,8 +93,38 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
     private var lastAnimationDuration: Double = 0.25
     private var lastAnimationCurveRaw: UInt = 7
 
+    private var pendingAdjustmentTask: Task<Void, Never>?
+    private weak var lastAdjustedField: UIView?
+    private var lastAdjustedKeyboardFrame: CGRect?
+    private var lastAdjustedTargetRect: CGRect?
+    private var isScrollAnimationInFlight: Bool = false
+    private var lastNotifiedShownHeight: CGFloat = 0
+
     private override init() {
         super.init()
+    }
+
+    // MARK: - Field Navigation
+
+    /// Moves focus to the previous text input in the current container.
+    @discardableResult
+    public func goPrevious() -> Bool {
+        navigateField(step: -1)
+    }
+
+    /// Moves focus to the next text input in the current container.
+    @discardableResult
+    public func goNext() -> Bool {
+        navigateField(step: 1)
+    }
+
+    private func navigateField(step: Int) -> Bool {
+        guard let field = activeField else { return false }
+        let fields = orderedResponderFields(for: field)
+        guard let index = fields.firstIndex(where: { $0 === field }) else { return false }
+        let targetIndex = index + step
+        guard fields.indices.contains(targetIndex) else { return false }
+        return fields[targetIndex].becomeFirstResponder()
     }
 
     // MARK: - Observation Lifecycle
@@ -65,6 +139,8 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
                        name: UITextView.textDidBeginEditingNotification, object: nil)
         nc.addObserver(self, selector: #selector(fieldDidEndEditing(_:)),
                        name: UITextView.textDidEndEditingNotification, object: nil)
+        nc.addObserver(self, selector: #selector(textViewDidChange(_:)),
+                       name: UITextView.textDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
                        name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         nc.addObserver(self, selector: #selector(keyboardFrameChanged(_:)),
@@ -75,10 +151,13 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
 
     private func stopObserving() {
         NotificationCenter.default.removeObserver(self)
+        pendingAdjustmentTask?.cancel()
+        pendingAdjustmentTask = nil
         resetAdjustment(duration: 0.2, curveRaw: 7)
         removeTapOutsideGesture()
         lastKeyboardFrameInWindow = nil
-        currentKeyboardHeight = 0
+        lastNotifiedShownHeight = 0
+        updateKeyboardHeight(0)
     }
 
     // MARK: - Notification Handlers
@@ -86,6 +165,9 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
     @objc private func fieldDidBeginEditing(_ notification: Notification) {
         guard let field = notification.object as? UIView else { return }
         activeField = field
+
+        configureAutoToolbarIfNeeded(for: field)
+        configureReturnKeyIfNeeded(for: field)
 
         if let window = field.window {
             installTapOutsideGestureIfNeeded(on: window)
@@ -106,9 +188,28 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
     }
 
     @objc private func fieldDidEndEditing(_ notification: Notification) {
-        guard let endedField = notification.object as? UIView,
-              activeField === endedField else { return }
+        guard let endedField = notification.object as? UIView else { return }
+        cleanupAutoToolbarIfOwned(on: endedField)
+        guard activeField === endedField else { return }
+        pendingAdjustmentTask?.cancel()
+        pendingAdjustmentTask = nil
         activeField = nil
+    }
+
+    @objc private func textViewDidChange(_ notification: Notification) {
+        guard let textView = notification.object as? UITextView,
+              activeField === textView,
+              let kbFrame = lastKeyboardFrameInWindow,
+              kbFrame.height > 0,
+              let window = textView.window else { return }
+
+        scheduleAdjustment(
+            field: textView,
+            window: window,
+            keyboardFrame: kbFrame,
+            duration: 0.15,
+            curveRaw: lastAnimationCurveRaw
+        )
     }
 
     @objc private func keyboardFrameChanged(_ notification: Notification) {
@@ -128,12 +229,22 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         lastKeyboardFrameInWindow = kbFrame
 
         guard let field = activeField else {
-            currentKeyboardHeight = kbFrame.height
+            updateKeyboardHeight(kbFrame.height)
             return
         }
 
         let effectiveFrame = effectiveKeyboardFrame(kbFrame, for: field)
-        currentKeyboardHeight = effectiveFrame.height
+        updateKeyboardHeight(effectiveFrame.height)
+        if effectiveFrame.height > 0, effectiveFrame.height != lastNotifiedShownHeight {
+            lastNotifiedShownHeight = effectiveFrame.height
+            onKeyboardWillShow?(effectiveFrame.height)
+        }
+
+        if notification.name == UIResponder.keyboardDidChangeFrameNotification,
+           lastAdjustedField === field,
+           (lastAdjustedKeyboardFrame == effectiveFrame || isScrollAnimationInFlight) {
+            return
+        }
 
         installTapOutsideGestureIfNeeded(on: window)
         scheduleAdjustment(
@@ -150,11 +261,21 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         let duration = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
         let curveRaw = (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt) ?? 7
 
+        pendingAdjustmentTask?.cancel()
+        pendingAdjustmentTask = nil
         activeField = nil
         lastKeyboardFrameInWindow = nil
-        currentKeyboardHeight = 0
+        lastNotifiedShownHeight = 0
+        updateKeyboardHeight(0)
+        onKeyboardWillHide?()
         removeTapOutsideGesture()
         resetAdjustment(duration: duration, curveRaw: curveRaw)
+    }
+
+    private func updateKeyboardHeight(_ newHeight: CGFloat) {
+        guard currentKeyboardHeight != newHeight else { return }
+        currentKeyboardHeight = newHeight
+        onKeyboardHeightDidChange?(newHeight)
     }
 
     // MARK: - Prediction Bar Calculation
@@ -193,6 +314,86 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         )
     }
 
+    // MARK: - Auto Toolbar & Return Key Management
+
+    private func configureAutoToolbarIfNeeded(for field: UIView) {
+        guard isToolbarEnabled(for: field),
+              let accessoryField = field as? SmartKeyboardEditableField else { return }
+
+        if let existing = accessoryField.inputAccessoryView as? SmartKeyboardToolbar {
+            existing.update(
+                tintColor: toolbarTintColor,
+                doneTitle: toolbarDoneButtonTitle,
+                canGoPrevious: canGoPrevious,
+                canGoNext: canGoNext
+            )
+        } else if accessoryField.inputAccessoryView == nil {
+            accessoryField.inputAccessoryView = makeToolbar()
+            if accessoryField.isFirstResponder {
+                accessoryField.reloadInputViews()
+            }
+        }
+    }
+
+    private func cleanupAutoToolbarIfOwned(on field: UIView) {
+        guard let accessoryField = field as? SmartKeyboardEditableField,
+              accessoryField.inputAccessoryView is SmartKeyboardToolbar else { return }
+        accessoryField.inputAccessoryView = nil
+    }
+
+    private func makeToolbar() -> SmartKeyboardToolbar {
+        let toolbar = SmartKeyboardToolbar(
+            tintColor: toolbarTintColor,
+            doneTitle: toolbarDoneButtonTitle,
+            target: self,
+            previousAction: #selector(handleToolbarPrevious),
+            nextAction: #selector(handleToolbarNext),
+            doneAction: #selector(handleToolbarDone)
+        )
+        toolbar.update(
+            tintColor: toolbarTintColor,
+            doneTitle: toolbarDoneButtonTitle,
+            canGoPrevious: canGoPrevious,
+            canGoNext: canGoNext
+        )
+        return toolbar
+    }
+
+    private func configureReturnKeyIfNeeded(for field: UIView) {
+        guard autoManageReturnKeyType,
+              let editableField = field as? SmartKeyboardEditableField else { return }
+        let fields = orderedResponderFields(for: field)
+        guard let index = fields.firstIndex(where: { $0 === field }) else { return }
+        editableField.returnKeyType = (index < fields.count - 1) ? .next : .done
+    }
+
+    @objc private func handleToolbarPrevious() {
+        goPrevious()
+    }
+
+    @objc private func handleToolbarNext() {
+        goNext()
+    }
+
+    @objc private func handleToolbarDone() {
+        activeField?.resignFirstResponder()
+    }
+
+    private func isToolbarEnabled(for field: UIView) -> Bool {
+        if let vc = owningViewController(for: field),
+           disabledToolbarViewControllerTypes.contains(where: { vc.isKind(of: $0) }) {
+            return false
+        }
+        var current: UIView? = field
+        while let view = current {
+            if let override = view.smartKeyboardToolbarEnabled {
+                return override
+            }
+            current = view.superview
+        }
+        return enableAutoToolbar
+    }
+
     // MARK: - Layout Adjustment
 
     private func scheduleAdjustment(
@@ -202,14 +403,18 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         duration: Double,
         curveRaw: UInt
     ) {
-        Task { @MainActor [weak self, weak field, weak window] in
-            guard let self,
+        pendingAdjustmentTask?.cancel()
+        pendingAdjustmentTask = Task { @MainActor [weak self, weak field, weak window] in
+            guard !Task.isCancelled,
+                  let self,
                   let field,
                   let window,
                   self.activeField === field else { return }
 
+            self.pendingAdjustmentTask = nil
+
             let effectiveFrame = self.effectiveKeyboardFrame(keyboardFrame, for: field)
-            self.currentKeyboardHeight = effectiveFrame.height
+            self.updateKeyboardHeight(effectiveFrame.height)
 
             self.applyAdjustment(
                 field: field,
@@ -228,14 +433,24 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         duration: Double,
         curveRaw: UInt
     ) {
-        if let vc = owningViewController(for: field),
-           disabledViewControllerTypes.contains(where: { vc.isKind(of: $0) }) {
+        if isDisabled(for: field, in: window) {
+            resetAdjustment(duration: duration, curveRaw: curveRaw)
             return
         }
 
-        let fieldFrame = field.convert(field.bounds, to: window)
-        let padding = keyboardDistanceFromTextField
+        let targetFrame = targetFrameInWindow(for: field, in: window)
+        let padding = effectiveDistance(for: field, in: window)
         let options = UIView.AnimationOptions(rawValue: curveRaw << 16)
+
+        guard KeyboardOffsetCalculator.shouldAvoidKeyboard(
+            fieldFrameInWindow: targetFrame,
+            keyboardFrameInWindow: keyboardFrame,
+            windowBounds: window.bounds,
+            padding: padding
+        ) else {
+            resetAdjustment(duration: duration, curveRaw: curveRaw)
+            return
+        }
 
         // 1. Prefer adjusting an enclosing vertical UIScrollView so navigation bars stay fixed.
         if let scrollView = enclosingScrollView(for: field) {
@@ -246,43 +461,88 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
                 adjustedScrollView = scrollView
             }
 
+            if lastAdjustedField === field,
+               lastAdjustedKeyboardFrame == keyboardFrame,
+               lastAdjustedTargetRect == targetFrame {
+                return
+            }
+
+            let isAnchored = KeyboardOffsetCalculator.isAnchoredToBottom(
+                keyboardFrameInWindow: keyboardFrame,
+                windowBounds: window.bounds
+            )
+            let systemBottomInset = scrollView.adjustedContentInset.bottom - scrollView.contentInset.bottom
+            let targetContentInsetBottom = isAnchored
+                ? KeyboardOffsetCalculator.scrollContentInsetBottom(
+                    keyboardHeight: keyboardFrame.height,
+                    systemBottomInset: systemBottomInset,
+                    savedContentInsetBottom: savedContentInsetBottom
+                )
+                : savedContentInsetBottom
+            let targetIndicatorInsetBottom = isAnchored
+                ? KeyboardOffsetCalculator.scrollContentInsetBottom(
+                    keyboardHeight: keyboardFrame.height,
+                    systemBottomInset: systemBottomInset,
+                    savedContentInsetBottom: savedScrollIndicatorInsetBottom
+                )
+                : savedScrollIndicatorInsetBottom
+
             let deltaY = KeyboardOffsetCalculator.scrollDeltaY(
-                fieldFrameInWindow: fieldFrame,
+                fieldFrameInWindow: targetFrame,
                 keyboardFrameInWindow: keyboardFrame,
                 padding: padding
             )
 
-            UIView.animate(withDuration: duration, delay: 0, options: options) {
-                scrollView.contentInset.bottom = max(self.savedContentInsetBottom, keyboardFrame.height)
-                scrollView.verticalScrollIndicatorInsets.bottom = max(
-                    self.savedScrollIndicatorInsetBottom,
-                    keyboardFrame.height
-                )
-                scrollView.layoutIfNeeded()
-                if deltaY > 0 {
-                    scrollView.contentOffset.y += deltaY
-                }
+            lastAdjustedField = field
+            lastAdjustedKeyboardFrame = keyboardFrame
+            lastAdjustedTargetRect = targetFrame
+            if duration > 0, deltaY > 0 {
+                isScrollAnimationInFlight = true
             }
+
+            UIView.animate(
+                withDuration: duration,
+                delay: 0,
+                options: options,
+                animations: {
+                    if scrollView.contentInset.bottom != targetContentInsetBottom {
+                        scrollView.contentInset.bottom = targetContentInsetBottom
+                        scrollView.layoutIfNeeded()
+                    }
+                    scrollView.verticalScrollIndicatorInsets.bottom = targetIndicatorInsetBottom
+                    if deltaY > 0 {
+                        scrollView.contentOffset.y += deltaY
+                    }
+                },
+                completion: { [weak self] _ in
+                    Task { @MainActor in
+                        self?.isScrollAnimationInFlight = false
+                    }
+                }
+            )
             return
         }
 
-        // 2. Fall back to shifting the owning UIViewController (UIKit or SwiftUI UIHostingController).
-        guard let vc = owningViewController(for: field) else { return }
-        if shiftedViewController !== vc {
+        // 2. Fall back to shifting a marked container or the owning UIViewController's view.
+        guard let container = shiftTargetView(for: field) else { return }
+        if shiftedView !== container {
             resetAdjustment(duration: 0, curveRaw: curveRaw)
-            shiftedViewController = vc
+            shiftedView = container
         }
 
         let shiftY = KeyboardOffsetCalculator.shiftY(
-            fieldFrameInWindow: fieldFrame,
+            fieldFrameInWindow: targetFrame,
             keyboardFrameInWindow: keyboardFrame,
             currentShiftY: currentShiftY,
             padding: padding
         )
         currentShiftY = shiftY
+        lastAdjustedField = field
+        lastAdjustedKeyboardFrame = keyboardFrame
+        lastAdjustedTargetRect = targetFrame
 
         UIView.animate(withDuration: duration, delay: 0, options: options) {
-            vc.view.transform = shiftY > 0
+            container.transform = shiftY > 0
                 ? CGAffineTransform(translationX: 0, y: -shiftY)
                 : .identity
         }
@@ -290,22 +550,79 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
 
     private func resetAdjustment(duration: Double, curveRaw: UInt) {
         let options = UIView.AnimationOptions(rawValue: curveRaw << 16)
-        let vcToReset = shiftedViewController
+        let viewToReset = shiftedView
         let scrollViewToReset = adjustedScrollView
         let originalBottom = savedContentInsetBottom
         let originalIndicatorBottom = savedScrollIndicatorInsetBottom
 
         currentShiftY = 0
-        shiftedViewController = nil
+        shiftedView = nil
         adjustedScrollView = nil
         savedContentInsetBottom = 0
         savedScrollIndicatorInsetBottom = 0
+        lastAdjustedField = nil
+        lastAdjustedKeyboardFrame = nil
+        lastAdjustedTargetRect = nil
+        isScrollAnimationInFlight = false
 
         UIView.animate(withDuration: duration, delay: 0, options: options) {
-            vcToReset?.view.transform = .identity
+            viewToReset?.transform = .identity
             scrollViewToReset?.contentInset.bottom = originalBottom
             scrollViewToReset?.verticalScrollIndicatorInsets.bottom = originalIndicatorBottom
         }
+    }
+
+    // MARK: - Per-View & SwiftUI Overrides
+
+    private func isDisabled(for field: UIView, in window: UIWindow) -> Bool {
+        if let vc = owningViewController(for: field),
+           disabledViewControllerTypes.contains(where: { vc.isKind(of: $0) }) {
+            return true
+        }
+
+        var current: UIView? = field
+        while let view = current {
+            if let override = view.smartKeyboardDisabledOverride {
+                return override
+            }
+            current = view.superview
+        }
+
+        #if canImport(SwiftUI)
+        if let swiftUIDisabled = SmartKeyboardScopeRegistry.shared.resolvedOverride(for: field, in: window).disabled {
+            return swiftUIDisabled
+        }
+        #endif
+
+        return false
+    }
+
+    private func effectiveDistance(for field: UIView, in window: UIWindow) -> CGFloat {
+        var current: UIView? = field
+        while let view = current {
+            if let override = view.smartKeyboardDistanceFromTextField {
+                return override
+            }
+            current = view.superview
+        }
+
+        #if canImport(SwiftUI)
+        if let swiftUIDistance = SmartKeyboardScopeRegistry.shared.resolvedOverride(for: field, in: window).distance {
+            return swiftUIDistance
+        }
+        #endif
+
+        return keyboardDistanceFromTextField
+    }
+
+    private func targetFrameInWindow(for field: UIView, in window: UIWindow) -> CGRect {
+        if let textView = field as? UITextView,
+           let selectedRange = textView.selectedTextRange {
+            let caretRect = textView.caretRect(for: selectedRange.end)
+            let clamped = KeyboardOffsetCalculator.clampedCaretRect(caretRect, within: textView.bounds)
+            return textView.convert(clamped, to: window)
+        }
+        return field.convert(field.bounds, to: window)
     }
 
     // MARK: - Tap Outside To Dismiss
@@ -338,14 +655,21 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard resignOnTouchOutside else { return false }
         if let touchedView = touch.view {
-            if touchedView is UITextField || touchedView is UITextView || touchedView is UIControl {
-                return false
+            if let customHook = shouldResignOnTouch {
+                return customHook(touchedView)
+            }
+            var current: UIView? = touchedView
+            while let view = current {
+                if view is UITextField || view is UITextView || view is UIControl || view is SmartKeyboardToolbar {
+                    return false
+                }
+                current = view.superview
             }
         }
         return true
     }
 
-    // MARK: - Responder Chain Helpers
+    // MARK: - Responder Chain & Hierarchy Helpers
 
     private func activeKeyWindow() -> UIWindow? {
         UIApplication.shared.connectedScenes
@@ -370,6 +694,17 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         return nil
     }
 
+    private func shiftTargetView(for field: UIView) -> UIView? {
+        var current = field.superview
+        while let superview = current {
+            if superview.isSmartKeyboardShiftContainer {
+                return superview
+            }
+            current = superview.superview
+        }
+        return owningViewController(for: field)?.view
+    }
+
     private func owningViewController(for view: UIView) -> UIViewController? {
         var responder: UIResponder? = view
         while let next = responder?.next {
@@ -380,5 +715,55 @@ public final class SmartKeyboard: NSObject, UIGestureRecognizerDelegate {
         }
         return nil
     }
+
+    private func orderedResponderFields(for field: UIView) -> [UIView] {
+        guard let root = owningViewController(for: field)?.view ?? field.window,
+              let window = field.window ?? root.window else {
+            return []
+        }
+
+        var collected: [UIView] = []
+        collectFocusableFields(in: root, into: &collected)
+
+        return collected.sorted { lhs, rhs in
+            let lf = lhs.convert(lhs.bounds, to: window)
+            let rf = rhs.convert(rhs.bounds, to: window)
+            if abs(lf.minY - rf.minY) > 4 {
+                return lf.minY < rf.minY
+            }
+            return lf.minX < rf.minX
+        }
+    }
+
+    private func collectFocusableFields(in view: UIView, into result: inout [UIView]) {
+        guard !view.isHidden, view.alpha > 0.01, view.isUserInteractionEnabled else { return }
+
+        if let textField = view as? UITextField {
+            if textField.isEnabled, textField.canBecomeFirstResponder, textField.smartKeyboardDisabledOverride != true {
+                result.append(textField)
+            }
+            return
+        }
+
+        if let textView = view as? UITextView {
+            if textView.isEditable, textView.canBecomeFirstResponder, textView.smartKeyboardDisabledOverride != true {
+                result.append(textView)
+            }
+            return
+        }
+
+        for subview in view.subviews {
+            collectFocusableFields(in: subview, into: &result)
+        }
+    }
 }
+
+@MainActor
+private protocol SmartKeyboardEditableField: UIView {
+    var inputAccessoryView: UIView? { get set }
+    var returnKeyType: UIReturnKeyType { get set }
+}
+
+extension UITextField: SmartKeyboardEditableField {}
+extension UITextView: SmartKeyboardEditableField {}
 #endif

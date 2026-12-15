@@ -89,4 +89,132 @@ final class KeyboardOffsetCalculatorTests: XCTestCase {
         // (558 + 12) - 500 = 70
         XCTAssertEqual(delta, 70)
     }
+
+    func testScrollContentInsetBottomSubtractsSystemBottomInset() {
+        // SwiftUI / system safe area already covers full keyboard height -> no extra contentInset
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.scrollContentInsetBottom(
+                keyboardHeight: 341,
+                systemBottomInset: 341,
+                savedContentInsetBottom: 0
+            ),
+            0
+        )
+
+        // Home indicator safe area (34 pt) already present -> only add remaining 307 pt
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.scrollContentInsetBottom(
+                keyboardHeight: 341,
+                systemBottomInset: 34,
+                savedContentInsetBottom: 0
+            ),
+            307
+        )
+
+        // Existing custom bottom inset is preserved if larger than uncovered keyboard height
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.scrollContentInsetBottom(
+                keyboardHeight: 341,
+                systemBottomInset: 341,
+                savedContentInsetBottom: 24
+            ),
+            24
+        )
+
+        // Zero keyboard height preserves saved contentInset.bottom
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.scrollContentInsetBottom(
+                keyboardHeight: 0,
+                systemBottomInset: 34,
+                savedContentInsetBottom: 16
+            ),
+            16
+        )
+    }
+
+    func testShouldAvoidKeyboardHandlesAnchoredFloatingAndNonOverlappingFrames() {
+        let windowBounds = CGRect(x: 0, y: 0, width: 768, height: 1024)
+        let field = CGRect(x: 40, y: 600, width: 300, height: 48)
+
+        // Anchored bottom keyboard overlapping horizontally -> should avoid
+        let anchoredKeyboard = CGRect(x: 0, y: 700, width: 768, height: 324)
+        XCTAssertTrue(
+            KeyboardOffsetCalculator.shouldAvoidKeyboard(
+                fieldFrameInWindow: field,
+                keyboardFrameInWindow: anchoredKeyboard,
+                windowBounds: windowBounds,
+                padding: 12
+            )
+        )
+        XCTAssertTrue(
+            KeyboardOffsetCalculator.isAnchoredToBottom(
+                keyboardFrameInWindow: anchoredKeyboard,
+                windowBounds: windowBounds
+            )
+        )
+
+        // Floating iPad keyboard on the right side (no horizontal overlap) -> should not avoid
+        let floatingRight = CGRect(x: 420, y: 550, width: 320, height: 260)
+        XCTAssertFalse(
+            KeyboardOffsetCalculator.shouldAvoidKeyboard(
+                fieldFrameInWindow: field,
+                keyboardFrameInWindow: floatingRight,
+                windowBounds: windowBounds,
+                padding: 12
+            )
+        )
+        XCTAssertFalse(
+            KeyboardOffsetCalculator.isAnchoredToBottom(
+                keyboardFrameInWindow: floatingRight,
+                windowBounds: windowBounds
+            )
+        )
+
+        // Floating iPad keyboard overlapping the field -> should avoid
+        let floatingOverlapping = CGRect(x: 100, y: 620, width: 320, height: 260)
+        XCTAssertTrue(
+            KeyboardOffsetCalculator.shouldAvoidKeyboard(
+                fieldFrameInWindow: field,
+                keyboardFrameInWindow: floatingOverlapping,
+                windowBounds: windowBounds,
+                padding: 12
+            )
+        )
+
+        // Floating keyboard completely above the field -> should not avoid
+        let floatingAbove = CGRect(x: 100, y: 100, width: 320, height: 260)
+        XCTAssertFalse(
+            KeyboardOffsetCalculator.shouldAvoidKeyboard(
+                fieldFrameInWindow: field,
+                keyboardFrameInWindow: floatingAbove,
+                windowBounds: windowBounds,
+                padding: 12
+            )
+        )
+    }
+
+    func testClampedCaretRectClampsWithinBoundsAndFallsBackWhenInvalid() {
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 120)
+
+        let validCaret = CGRect(x: 12, y: 80, width: 2, height: 20)
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.clampedCaretRect(validCaret, within: bounds),
+            validCaret
+        )
+
+        let outOfBoundsCaret = CGRect(x: 12, y: 200, width: 2, height: 20)
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.clampedCaretRect(outOfBoundsCaret, within: bounds),
+            CGRect(x: 12, y: 100, width: 2, height: 20)
+        )
+
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.clampedCaretRect(.null, within: bounds),
+            bounds
+        )
+        XCTAssertEqual(
+            KeyboardOffsetCalculator.clampedCaretRect(.infinite, within: bounds),
+            bounds
+        )
+    }
 }

@@ -8,9 +8,13 @@ Enable once at app launch and every `UITextField`, `UITextView`, SwiftUI `TextFi
 
 - **One-line global setup** — works across all screens without per-screen delegates or modifiers
 - **UIKit + SwiftUI support** — works with `UIViewController`, `UIScrollView`, and SwiftUI `UIHostingController`
-- **Smart container detection** — adjusts `contentInset` + `contentOffset` inside `UIScrollView`, or shifts the owning view controller when no scroll view is present
-- **Prevents double-shifting** — respects SwiftUI's native safe-area adjustment and accounts for prior shifts when switching fields
-- **Tap outside to dismiss** — enabled by default (`resignOnTouchOutside = true`)
+- **Smart container detection** — adjusts `contentInset` + `contentOffset` inside `UIScrollView` (without double-insetting SwiftUI safe-area scroll views), or shifts a marked container / owning view controller
+- **Automatic toolbar & field navigation** — optional Previous / Next / Done `UIToolbar` (`enableAutoToolbar`), `goPrevious()` / `goNext()`, and `autoManageReturnKeyType`
+- **Multiline `UITextView` caret tracking** — follows the active caret line as text grows
+- **Per-view & SwiftUI overrides** — `.smartKeyboardDisabled()`, `.smartKeyboardDistance(_:)`, and `UIView` overrides
+- **Reactive height & callbacks** — `ObservableObject` (`$currentKeyboardHeight`), `.onKeyboardHeightChange`, and lifecycle callbacks
+- **Floating / hardware keyboard guard** — ignores non-overlapping floating iPad or hardware keyboards
+- **Tap outside to dismiss** — enabled by default (`resignOnTouchOutside = true`) with `shouldResignOnTouch` hook
 
 ## Requirements
 
@@ -103,14 +107,49 @@ func application(
 // Extra spacing between the active field and the top of the keyboard (default: 12 pt)
 SmartKeyboard.shared.keyboardDistanceFromTextField = 12
 
+// Attach an automatic Previous / Next / Done toolbar when inputAccessoryView is nil
+SmartKeyboard.shared.enableAutoToolbar = true
+SmartKeyboard.shared.toolbarTintColor = .systemBlue
+SmartKeyboard.shared.toolbarDoneButtonTitle = "Done"
+SmartKeyboard.shared.autoManageReturnKeyType = true
+
 // Dismiss keyboard when tapping outside text inputs (default: true)
 SmartKeyboard.shared.resignOnTouchOutside = true
+SmartKeyboard.shared.shouldResignOnTouch = { touchedView in
+    !(touchedView is UIButton)
+}
 
-// Opt specific view controllers out of automatic shifting
+// Opt specific view controllers out of automatic shifting or toolbars
 SmartKeyboard.shared.disabledViewControllerTypes = [MyCustomViewController.self]
+SmartKeyboard.shared.disabledToolbarViewControllerTypes = [MyCustomViewController.self]
 
-// Read the current visible keyboard height (in points)
+// Read or observe the current visible keyboard height (in points)
 let keyboardHeight = SmartKeyboard.shared.currentKeyboardHeight
+SmartKeyboard.shared.onKeyboardWillShow = { height in print("Shown:", height) }
+SmartKeyboard.shared.onKeyboardWillHide = { print("Hidden") }
+SmartKeyboard.shared.onKeyboardHeightDidChange = { height in print("Height:", height) }
+```
+
+### Per-View & SwiftUI Modifiers
+
+```swift
+// SwiftUI
+VStack {
+    TextField("Name", text: $name)
+        .smartKeyboardDistance(24)
+
+    TextField("Notes", text: $notes)
+        .smartKeyboardDisabled()
+}
+.onKeyboardHeightChange { height in
+    print("Keyboard height:", height)
+}
+
+// UIKit per-view overrides & fixed-header container shifting
+textField.smartKeyboardDistanceFromTextField = 20
+textField.smartKeyboardDisabled = true
+textField.smartKeyboardToolbarEnabled = false
+contentContainerView.isSmartKeyboardShiftContainer = true
 ```
 
 ## How It Works
