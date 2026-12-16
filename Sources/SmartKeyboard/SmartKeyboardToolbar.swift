@@ -35,18 +35,37 @@ internal final class SmartKeyboardToolbar: UIToolbar {
             nextItem.title = "Next"
         }
 
+        let doneStyle: UIBarButtonItem.Style
+        if #available(iOS 26.0, *) {
+            // Avoid iOS 26 prominent floating glass pill styling on the Done button.
+            doneStyle = .plain
+        } else {
+            doneStyle = .done
+        }
+
         self.doneItem = UIBarButtonItem(
             title: doneTitle,
-            style: .done,
+            style: doneStyle,
             target: target,
             action: doneAction
         )
 
+        if #available(iOS 26.0, *) {
+            let semibold = UIFont.systemFont(ofSize: 17, weight: .semibold)
+            doneItem.setTitleTextAttributes([.font: semibold], for: .normal)
+            doneItem.setTitleTextAttributes([.font: semibold], for: .highlighted)
+            previousItem.hidesSharedBackground = true
+            nextItem.hidesSharedBackground = true
+            doneItem.hidesSharedBackground = true
+        }
+
         super.init(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 44))
 
         barStyle = .default
-        isTranslucent = true
+        isTranslucent = false
+        backgroundColor = .secondarySystemBackground
         autoresizingMask = [.flexibleWidth]
+        applyClassicOpaqueAppearance()
         if let tintColor {
             self.tintColor = tintColor
         }
@@ -54,6 +73,19 @@ internal final class SmartKeyboardToolbar: UIToolbar {
         let spacer = UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
         items = [previousItem, nextItem, spacer, doneItem]
         sizeToFit()
+    }
+
+    private func applyClassicOpaqueAppearance() {
+        let appearance = UIToolbarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = .secondarySystemBackground
+        appearance.shadowColor = .separator
+        standardAppearance = appearance
+        compactAppearance = appearance
+        if #available(iOS 15.0, *) {
+            scrollEdgeAppearance = appearance
+            compactScrollEdgeAppearance = appearance
+        }
     }
 
     @available(*, unavailable)

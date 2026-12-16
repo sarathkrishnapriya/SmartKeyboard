@@ -186,6 +186,31 @@ final class SmartKeyboardTests: XCTestCase {
         XCTAssertTrue(secondField.isFirstResponder)
     }
 
+    func testAutoToolbarUsesClassicOpaqueBarAppearance() async {
+        SmartKeyboard.shared.enableAutoToolbar = true
+
+        textField.becomeFirstResponder()
+        postBeginEditing(textField)
+        await settleMainActorTasks()
+
+        guard let toolbar = textField.inputAccessoryView as? UIToolbar else {
+            return XCTFail("Expected UIToolbar inputAccessoryView")
+        }
+
+        XCTAssertFalse(toolbar.isTranslucent)
+        XCTAssertEqual(toolbar.standardAppearance.backgroundColor, .secondarySystemBackground)
+        if #available(iOS 15.0, *) {
+            XCTAssertEqual(toolbar.scrollEdgeAppearance?.backgroundColor, .secondarySystemBackground)
+        }
+        if #available(iOS 26.0, *) {
+            let visibleItems = (toolbar.items ?? []).filter { $0.title != nil || $0.image != nil }
+            XCTAssertEqual(visibleItems.count, 3)
+            for item in visibleItems {
+                XCTAssertTrue(item.hidesSharedBackground)
+            }
+        }
+    }
+
     func testPerViewOverridesAndDisabledState() async {
         scrollView.contentInsetAdjustmentBehavior = .never
         textField.smartKeyboardDistanceFromTextField = 30
@@ -330,6 +355,49 @@ final class SmartKeyboardTests: XCTestCase {
         // Overlap is 20 + per-field SwiftUI distance 28 = 48
         XCTAssertEqual(host.view.transform.ty, -48, accuracy: 2.0)
         XCTAssertTrue(observedHeights.contains(kbFrame.height))
+    }
+
+    func testSwiftUIScrollViewInsideUIHostingControllerDoesNotOverScroll() async {
+        let field1 = UITextField(frame: .zero)
+        let field2 = UITextField(frame: .zero)
+
+        let rootView = ScrollView {
+            VStack(spacing: 10) {
+                Color.clear.frame(height: 360)
+                TestHostedFieldView(textField: field1)
+                    .frame(height: 56)
+                TestHostedFieldView(textField: field2)
+                    .frame(height: 56)
+                Color.clear.frame(height: 220)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .edgesIgnoringSafeArea(.top)
+
+        let host = UIHostingController(rootView: rootView)
+        let containerVC = UIViewController()
+        containerVC.addChild(host)
+        containerVC.view.addSubview(host.view)
+        host.view.frame = window.bounds
+        host.didMove(toParent: containerVC)
+        window.rootViewController = containerVC
+        window.layoutIfNeeded()
+        await settleMainActorTasks()
+
+        let kbFrame = CGRect(x: 0, y: 471, width: 375, height: 341)
+
+        // Simulate SwiftUI keyboard safe-area inset + SmartKeyboard notification
+        host.additionalSafeAreaInsets.bottom = 341
+        postBeginEditing(field2)
+        postKeyboardFrame(name: UIResponder.keyboardWillChangeFrameNotification, frame: kbFrame, duration: 0.25)
+        await settleMainActorTasks()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+
+        let field2After = field2.convert(field2.bounds, to: window)
+
+        // Field 2 should sit just above keyboard (471 - 12 = 459), NOT pushed far away from keyboard top!
+        XCTAssertGreaterThanOrEqual(field2After.maxY, 440)
+        XCTAssertLessThanOrEqual(field2After.maxY, 460)
     }
 
     // MARK: - Helpers
